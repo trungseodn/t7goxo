@@ -4,11 +4,16 @@ import { ztteam_getStorageRoot } from '../common/ztteam_storage.util';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { ZTTeamStorageCleanupCron } from '../storage-cleanup/storage-cleanup.cron';
+
 @Injectable()
 export class ZTTeamSettingsService {
   private readonly logger = new Logger(ZTTeamSettingsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storageCleanupCron: ZTTeamStorageCleanupCron,
+  ) {}
 
   async ztteam_getSettings() {
     const records = await this.prisma.ztteam_settings.findMany();
@@ -113,5 +118,24 @@ export class ZTTeamSettingsService {
     }
 
     return result;
+  }
+
+  async ztteam_cleanupStorage(retentionDays?: number) {
+    return this.storageCleanupCron.ztteam_cleanStorage(retentionDays);
+  }
+
+  async ztteam_getStorageStatus() {
+    const postedTotal = await this.prisma.ztteam_images.count({ where: { is_posted: true } });
+    const unpostedTotal = await this.prisma.ztteam_images.count({ where: { is_posted: false } });
+    const postedCleaned = await this.prisma.ztteam_images.count({
+      where: { is_posted: true, image_url: 'DELETED' },
+    });
+    const postedActive = postedTotal - postedCleaned;
+    return {
+      postedTotal,
+      unpostedTotal,
+      postedCleaned,
+      postedActive,
+    };
   }
 }

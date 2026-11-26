@@ -38,6 +38,8 @@ export default function SystemSettingsPage() {
   /** AI Live Health State */
   const [aiHealth, setAiHealth] = useState<any>(null);
   const [isCheckingAiHealth, setIsCheckingAiHealth] = useState(false);
+  const [isCleaningStorage, setIsCleaningStorage] = useState(false);
+  const [storageStatus, setStorageStatus] = useState<any>(null);
 
   useEffect(() => {
     const fetchSettings = async () => {
@@ -54,11 +56,39 @@ export default function SystemSettingsPage() {
     ztteam_fetchPagesFromDB();
     ztteam_fetchBgmList();
     ztteam_checkAiHealth();
+    ztteam_fetchStorageStatus();
 
     return () => {
       if (bgmAudio) bgmAudio.pause();
     };
   }, []);
+
+  const ztteam_fetchStorageStatus = async () => {
+    try {
+      const res = await api.get('settings/storage-status');
+      setStorageStatus(res.data);
+    } catch (e) {}
+  };
+
+  const ztteam_handleCleanStorageNow = async (customDays?: number) => {
+    const days = customDays !== undefined ? customDays : Number(settings.video_retention_days || 7);
+    const msg = days === 0
+      ? 'Bạn có chắc chắn muốn dọn dẹp TOÀN BỘ media của tất cả các bài viết đã đăng để giải phóng tối đa ổ cứng VPS?'
+      : `Bạn có chắc chắn muốn dọn dẹp các tệp media của các bài viết đã đăng cũ hơn ${days} ngày?`;
+    if (!window.confirm(msg)) return;
+
+    try {
+      setIsCleaningStorage(true);
+      ztteam_showToast('Đang tiến hành dọn dẹp các bài viết đã đăng trên VPS...', 'info');
+      const res = await api.post('settings/cleanup-storage', { retentionDays: days });
+      ztteam_showToast(`Dọn dẹp thành công! Đã xóa ${res.data.deletedImagesCount} bài đã đăng và giải phóng ${res.data.freedMb} MB ổ cứng VPS.`, 'success');
+      ztteam_fetchStorageStatus();
+    } catch (err: any) {
+      ztteam_showToast(err.response?.data?.message || err.message || 'Lỗi dọn dẹp', 'error');
+    } finally {
+      setIsCleaningStorage(false);
+    }
+  };
 
   /** ZTTeam: Kiểm tra trực tiếp thông số và hạn ngạch AI */
   const ztteam_checkAiHealth = async () => {
@@ -517,13 +547,52 @@ export default function SystemSettingsPage() {
                   value={settings.video_retention_days || '7'}
                   onChange={(val) => setSettings(prev => ({ ...prev, video_retention_days: val }))}
                   options={[
+                    { value: '1', label: '1 Ngày (Khuyên dùng khi VPS nhiều bài)' },
                     { value: '3', label: '3 Ngày' },
-                    { value: '7', label: '7 Ngày' },
+                    { value: '7', label: '7 Ngày (Mặc định)' },
                     { value: '30', label: '30 Ngày' },
                     { value: '0', label: 'Không bao giờ xóa' }
                   ]}
                 />
-                <p className="text-[11px] text-fb-text-muted mt-1">Giúp giải phóng dung lượng ổ cứng cho Server.</p>
+                <p className="text-[11px] text-fb-text-muted mt-1">Giúp tự động xóa video/ảnh của bài đã đăng để giải phóng dung lượng ổ cứng cho Server.</p>
+              </div>
+
+              {storageStatus && (
+                <div className="bg-fb-surface-hover/30 p-3.5 rounded-xl border border-fb-surface-hover/60 space-y-2 text-xs">
+                  <div className="flex items-center justify-between text-fb-text-muted">
+                    <span>Tổng bài đã đăng trên hệ thống:</span>
+                    <span className="font-bold text-fb-text">{storageStatus.postedTotal?.toLocaleString() || 0} bài</span>
+                  </div>
+                  <div className="flex items-center justify-between text-fb-text-muted">
+                    <span>Bài đã dọn media (DELETED):</span>
+                    <span className="font-bold text-emerald-400">{storageStatus.postedCleaned?.toLocaleString() || 0} bài</span>
+                  </div>
+                  <div className="flex items-center justify-between text-fb-text-muted">
+                    <span>Bài đã đăng còn lưu media:</span>
+                    <span className="font-bold text-amber-400">{storageStatus.postedActive?.toLocaleString() || 0} bài</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="pt-2 flex flex-col sm:flex-row gap-2">
+                <button
+                  type="button"
+                  onClick={() => ztteam_handleCleanStorageNow()}
+                  disabled={isCleaningStorage}
+                  className="flex-1 bg-gradient-to-r from-fb-blue to-cyan-500 text-white px-4 py-2.5 rounded-xl text-xs font-bold hover:opacity-90 transition-all flex items-center justify-center gap-1.5 shadow-md shadow-blue-500/20 disabled:opacity-50"
+                >
+                  <span className="material-symbols-outlined text-base">{isCleaningStorage ? 'sync' : 'cleaning_services'}</span>
+                  <span>{isCleaningStorage ? 'Đang dọn dẹp...' : 'Dọn dẹp bài đã đăng ngay'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => ztteam_handleCleanStorageNow(0)}
+                  disabled={isCleaningStorage}
+                  className="border border-red-500/30 text-red-400 hover:bg-red-500/10 px-3 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1 disabled:opacity-50"
+                  title="Dọn sạch media của toàn bộ bài viết đã đăng thành công để tối đa dung lượng trống VPS"
+                >
+                  <span>Dọn tất cả bài đã đăng (0 ngày)</span>
+                </button>
               </div>
             </div>
           </div>

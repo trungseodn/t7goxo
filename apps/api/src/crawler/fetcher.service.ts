@@ -694,24 +694,26 @@ export class ZTTeamFetcherService {
     }
 
     // Trường hợp B: Truyện tự sự ngôi thứ nhất (First-person confession / life story)
-    // Yêu cầu: Ngôi thứ nhất >= 3 lần, có nhân vật hoặc tình tiết drama
-    if (firstPersonCount >= 3 && ((characterScore >= 1 && dramaScore >= 1) || dramaScore >= 2 || characterScore >= 2)) {
+    if (firstPersonCount >= 2 && (characterScore >= 1 || dramaScore >= 1)) {
       return { isStory: true };
     }
 
     // Trường hợp C: Truyện kể có thoại nhân vật (Narrative story with dialogue)
-    // Yêu cầu: Lời thoại >= 1 đoạn, có nhân vật hoặc tình tiết drama
     if (dialogueCount >= 1 && (characterScore >= 1 || dramaScore >= 1)) {
       return { isStory: true };
     }
 
-    // Trường hợp D: Truyện ngôi thứ ba giàu nhân vật và kịch tính (Third-person narrative drama)
-    if (characterScore >= 2 && dramaScore >= 2) {
+    // Trường hợp D: Truyện ngôi thứ ba có nhân vật và kịch tính (Third-person narrative drama)
+    if (characterScore >= 1 && dramaScore >= 1) {
       return { isStory: true };
     }
 
-    // Trường hợp E: Bài viết ngôi thứ ba không có thoại, không có Part/Chapter, không có tự sự
-    // Đây thường là bài viết tin tức, bài tường thuật sự kiện, hoặc văn bản tin tức chung chung -> BỎ QUA
+    // Trường hợp E: Có sự xuất hiện rõ rệt của nhân vật gia đình/đời sống hoặc tình tiết drama
+    if (characterScore >= 2 || dramaScore >= 2) {
+      return { isStory: true };
+    }
+
+    // Trường hợp F: Bài viết không có bất kỳ yếu tố nhân vật hay drama nào -> Thường là thông báo hoặc văn bản phi cốt truyện
     return {
       isStory: false,
       reason: `Nội dung thiếu đặc trưng câu chuyện tự sự (Ngôi kể: ${firstPersonCount}, Nhân vật: ${characterScore}, Drama: ${dramaScore}, Lời thoại: ${dialogueCount})`,

@@ -120,8 +120,17 @@ export class ZTTeamCrawlerService {
         currentTemplateId = 'source_original';
         this.logger.log(`Sử dụng trực tiếp ảnh gốc bài viết: ${image2kUrl}`);
       } else {
-        /** Bài viết không có ảnh gốc dự phòng */
-        throw new Error('[KHÔNG ĐỦ ĐIỀU KIỆN] Bài viết không có ảnh gốc bài viết, không đủ điều kiện xuất bản.');
+        /** Bài viết không có ảnh gốc từ web nguồn -> Tự động tải ảnh câu chuyện dự phòng chất lượng cao thay vì loại bỏ bài */
+        this.logger.warn(`Bài viết "${storyTitle}" không có ảnh gốc từ web nguồn. Đang tải ảnh dự phòng câu chuyện...`);
+        try {
+          const fallbackImageUrl = 'https://picsum.photos/1080/1350';
+          const savedSource = await this.fetcherService.ztteam_downloadAndSaveSourceImage(fallbackImageUrl, storyTitle);
+          image2kUrl = savedSource.storageUrl;
+          imageLocalPath = savedSource.localPath;
+          currentTemplateId = 'source_original';
+        } catch (fallbackErr: any) {
+          throw new Error(`[KHÔNG ĐỦ ĐIỀU KIỆN] Bài viết không có ảnh gốc và không tải được ảnh dự phòng: ${fallbackErr.message}`);
+        }
       }
     } else {
       this.logger.log(`Tái sử dụng ảnh bài viết đã có: ${image2kUrl}`);

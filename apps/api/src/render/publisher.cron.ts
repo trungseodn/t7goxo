@@ -252,37 +252,48 @@ export class ZTTeamPublisherCron {
         /** 5. Phân loại bài đăng Video Reel và Ảnh cho Page này */
         const pageReelsOld = pendingReels.filter(r => r.page_id === pageId);
         const pageImagesWithVideo = pendingImages.filter(i => i.page_id === pageId && i.video_url);
-        const pageImagesOnly = pendingImages.filter(i => i.page_id === pageId && !i.video_url);
+        /** ZTTeam: Chỉ coi là bài Ảnh thuần túy khi bài KHÔNG CÓ video và KHÔNG ĐANG trong quá trình chờ/render video (PENDING, PROCESSING) */
+        const pageImagesOnly = pendingImages.filter(i =>
+          i.page_id === pageId &&
+          !i.video_url &&
+          i.video_status !== 'PENDING' &&
+          i.video_status !== 'PROCESSING'
+        );
 
-        /** Tập hợp tất cả các ứng viên Reel */
+        /** Tập hợp tất cả các ứng viên Reel đã có file video sẵn sàng */
         const allAvailableReels = [
           ...pageReelsOld.map(r => ({ type: 'reel_legacy' as const, data: r })),
           ...pageImagesWithVideo.map(i => ({ type: 'image_reel' as const, data: i })),
         ];
 
-        /** Tập hợp tất cả các ứng viên Ảnh */
+        /** Tập hợp tất cả các ứng viên Ảnh thực thụ */
         const allAvailableImages = pageImagesOnly.map(i => ({ type: 'image_only' as const, data: i }));
 
         let selectedItem: { type: 'reel_legacy' | 'image_reel' | 'image_only'; data: any } | null = null;
 
         if (post_format === 'reel') {
-          /** Cấu hình: Nếu chọn reel thì đăng reel, nếu bài chuẩn bị đăng ko có reel thì đăng ảnh (đảm bảo phải có bài để đăng) */
+          /** Cấu hình: Đăng Video (Reels Facebook) -> TUYỆT ĐỐI chỉ đăng Video Reel, không tự ý đăng ảnh khi video chưa xong */
           if (allAvailableReels.length > 0) {
             selectedItem = allAvailableReels[0];
-          } else if (allAvailableImages.length > 0) {
-            selectedItem = allAvailableImages[0];
-          } else if (pageImagesWithVideo.length > 0) {
-            selectedItem = { type: 'image_only', data: pageImagesWithVideo[0] };
+          } else {
+            const pendingVideosCount = pendingImages.filter(i =>
+              i.page_id === pageId && (i.video_status === 'PENDING' || i.video_status === 'PROCESSING')
+            ).length;
+            if (pendingVideosCount > 0) {
+              this.logger.log(`Page ${page.name}: Cấu hình chỉ đăng Reel nhưng đang có ${pendingVideosCount} video đang xử lý/chờ render. Chờ video hoàn thành, không đăng ảnh thay thế.`);
+            } else {
+              this.logger.log(`Page ${page.name}: Cấu hình chỉ đăng Reel nhưng chưa có video nào sẵn sàng. Bỏ qua lượt này.`);
+            }
           }
         } else if (post_format === 'image') {
-          /** Cấu hình: Nếu chọn ảnh thì chắc chắn phải đăng ảnh */
+          /** Cấu hình: Đăng Ảnh 2K -> Chỉ đăng ảnh */
           if (allAvailableImages.length > 0) {
             selectedItem = allAvailableImages[0];
           } else if (pageImagesWithVideo.length > 0) {
             selectedItem = { type: 'image_only', data: pageImagesWithVideo[0] };
           }
         } else {
-          /** Cấu hình: Nếu chọn ảnh và reel xen kẽ thì đăng đúng chuẩn, trường hợp reel ko có vẫn đăng ảnh */
+          /** Cấu hình: Xen kẽ (Tự động luân phiên Ảnh 2K & Reel) */
           if (lastPostType === 'reel') {
             /** Lượt trước đăng Reel -> Lượt này đăng Ảnh */
             if (allAvailableImages.length > 0) {
@@ -291,13 +302,18 @@ export class ZTTeamPublisherCron {
               selectedItem = { type: 'image_only', data: pageImagesWithVideo[0] };
             }
           } else {
-            /** Lượt trước đăng Ảnh -> Lượt này đăng Reel. Trường hợp reel ko có vẫn đăng ảnh */
+            /** Lượt trước đăng Ảnh -> Lượt này đăng Reel */
             if (allAvailableReels.length > 0) {
               selectedItem = allAvailableReels[0];
-            } else if (allAvailableImages.length > 0) {
-              selectedItem = allAvailableImages[0];
-            } else if (pageImagesWithVideo.length > 0) {
-              selectedItem = { type: 'image_only', data: pageImagesWithVideo[0] };
+            } else {
+              const pendingVideosCount = pendingImages.filter(i =>
+                i.page_id === pageId && (i.video_status === 'PENDING' || i.video_status === 'PROCESSING')
+              ).length;
+              if (pendingVideosCount > 0) {
+                this.logger.log(`Page ${page.name}: Đến lượt đăng Reel (chế độ Xen kẽ) nhưng có ${pendingVideosCount} video đang xử lý. Chờ video hoàn thành.`);
+              } else {
+                this.logger.log(`Page ${page.name}: Đến lượt đăng Reel (chế độ Xen kẽ) nhưng chưa có Reel sẵn sàng. Chờ lượt sau.`);
+              }
             }
           }
         }
