@@ -51,6 +51,8 @@ export class ZTTeamPublisherCron {
   private isCheckingComments = false;
   /** ZTTeam: Lưu vết thời điểm xuất bản gần nhất trên toàn hệ thống (mọi Page) để chống Burst API */
   private ztteam_lastGlobalPublishTimestamp = 0;
+  /** ZTTeam: Lưu thời gian tạm nghỉ (cooldown) cho các FB Account bị Meta giới hạn tần suất (Code 368) */
+  private accountCooldownUntil = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -126,6 +128,12 @@ export class ZTTeamPublisherCron {
 
         /** Nếu Page đang tắt tự động đăng bài hoặc bị vô hiệu hóa thì bỏ qua */
         if (auto_publish_enabled === false || page.is_active === false) {
+          continue;
+        }
+
+        /** Nếu FB Account chứa Page đang trong thời gian tạm nghỉ chống Code 368 thì bỏ qua */
+        const cooldownEnd = page.fb_account_id ? this.accountCooldownUntil.get(page.fb_account_id) : undefined;
+        if (cooldownEnd && Date.now() < cooldownEnd) {
           continue;
         }
 
@@ -350,30 +358,51 @@ export class ZTTeamPublisherCron {
       this.logger.log(`[ZTTeam Global Dispatcher] Có ${eligibleCandidates.length} bài sẵn sàng xuất bản. Đang điều phối hàng đợi...`);
 
       /**
-       * ZTTeam Multi-Page Dispatcher:
-       * Điều phối tối đa 3 Page khác nhau trong mỗi phút để giải tỏa hàng đợi
-       * Giãn cách an toàn 5 giây giữa các Page khác nhau để Meta không bao giờ báo lỗi burst API
+       * ZTTeam Multi-Page Account-Spread Dispatcher:
+       * Điều phối tối đa 5 Page khác nhau trong mỗi phút, ưu tiên trải đều mỗi FB Account tối đa 1 bài trước
+       * để tránh dồn request vào 1 tài khoản gây lỗi Meta Code 368, đồng thời giữ nhịp độ đủ 800+ bài/ngày.
        */
-      const MAX_POSTS_PER_MINUTE_BATCH = 3;
-      const dispatchedPageIds = new Set<string>();
+      const MAX_POSTS_PER_MINUTE_BATCH = 5;
+      const selectedBatch: typeof eligibleCandidates = [];
+      const pickedPageIds = new Set<string>();
+      const pickedAccountIds = new Set<string>();
 
+      /** Vòng 1: Chọn mỗi FB Account 1 Page lâu nhất chưa đăng trước (Account-Spread) */
       for (const candidate of eligibleCandidates) {
-        if (dispatchedPageIds.size >= MAX_POSTS_PER_MINUTE_BATCH) {
-          break;
+        if (selectedBatch.length >= MAX_POSTS_PER_MINUTE_BATCH) break;
+        const accId = candidate.page.fb_account_id || candidate.page.id;
+        if (!pickedPageIds.has(candidate.page.id) && !pickedAccountIds.has(accId)) {
+          selectedBatch.push(candidate);
+          pickedPageIds.add(candidate.page.id);
+          pickedAccountIds.add(accId);
         }
+      }
 
+      /** Vòng 2: Nếu chưa đủ 5 bài, lấp thêm từ các ứng viên tiếp theo */
+      for (const candidate of eligibleCandidates) {
+        if (selectedBatch.length >= MAX_POSTS_PER_MINUTE_BATCH) break;
+        if (!pickedPageIds.has(candidate.page.id)) {
+          selectedBatch.push(candidate);
+          pickedPageIds.add(candidate.page.id);
+        }
+      }
+
+      let lastAccountId: string | null = null;
+      let dispatchedCount = 0;
+
+      for (const candidate of selectedBatch) {
         const { selectedItem, page } = candidate;
-        if (dispatchedPageIds.has(page.id)) {
-          continue;
+        const accId = page.fb_account_id || page.id;
+
+        if (dispatchedCount > 0) {
+          const gapMs = lastAccountId === accId ? 5000 : 2500;
+          this.logger.log(`[ZTTeam Global Dispatcher] Giãn cách bảo vệ Meta (${gapMs / 1000}s) trước khi xuất bản Page tiếp theo...`);
+          await new Promise(resolve => setTimeout(resolve, gapMs));
         }
 
-        if (dispatchedPageIds.size > 0) {
-          this.logger.log(`[ZTTeam Global Dispatcher] Giãn cách bảo vệ Meta: Chờ 5s trước khi xuất bản Page tiếp theo...`);
-          await new Promise(resolve => setTimeout(resolve, 5000));
-        }
-
-        dispatchedPageIds.add(page.id);
-        this.logger.log(`[ZTTeam Global Dispatcher] Đang xuất bản (${dispatchedPageIds.size}/${MAX_POSTS_PER_MINUTE_BATCH}) cho Page: ${page.name} (Đã chờ: ${candidate.diffMinutesFromLastPost === Infinity ? 'Mới/Vô cực' : candidate.diffMinutesFromLastPost + 'm'})`);
+        dispatchedCount++;
+        lastAccountId = accId;
+        this.logger.log(`[ZTTeam Global Dispatcher] Đang xuất bản (${dispatchedCount}/${selectedBatch.length}) cho Page: ${page.name} (Đã chờ: ${candidate.diffMinutesFromLastPost === Infinity ? 'Mới/Vô cực' : candidate.diffMinutesFromLastPost + 'm'})`);
 
         try {
           if (selectedItem.type === 'reel_legacy') {
@@ -503,9 +532,21 @@ export class ZTTeamPublisherCron {
         extractedError.includes('4854002') ||
         extractedError.includes('xác nhận danh tính') ||
         extractedError.includes('confirm your identity');
+      const isRateLimit =
+        extractedError.includes('Code 368') ||
+        extractedError.includes('1390008') ||
+        extractedError.includes('1404112') ||
+        extractedError.toLowerCase().includes('limit how often') ||
+        extractedError.toLowerCase().includes('try again later');
 
+      if (isRateLimit && page.fb_account_id) {
+        this.accountCooldownUntil.set(page.fb_account_id, Date.now() + 45 * 60 * 1000);
+        this.logger.warn(`[RATE LIMIT COOLDOWN] Tài khoản "${page?.fb_account?.name || page.fb_account_id}" bị giới hạn tần suất (Code 368). Tạm nghỉ 45 phút rồi đăng lại, giữ nguyên bài ${reel.id}.`);
+      }
+
+      const maxRetries = isRateLimit ? 10 : 3;
       let currentRetries = (reel.post_retry_count || 0) + 1;
-      this.logger.error(`Failed to auto-publish reel ${reel.id} (Attempt ${currentRetries}/3): ${extractedError}`);
+      this.logger.error(`Failed to auto-publish reel ${reel.id} (Attempt ${currentRetries}/${maxRetries}): ${extractedError}`);
 
       if (isIdentityCheckpoint) {
         /**
@@ -513,7 +554,7 @@ export class ZTTeamPublisherCron {
          * Meta yêu cầu xác nhận danh tính trên điện thoại.
          * Dừng thử lại ngay (set 3) và tạm dừng auto_publish trên Page để bảo vệ BM và các Page khác.
          */
-        currentRetries = 3;
+        currentRetries = maxRetries;
         await this.prisma.ztteam_pages.update({
           where: { id: page.id },
           data: {
@@ -524,15 +565,15 @@ export class ZTTeamPublisherCron {
         this.logger.warn(`[CIRCUIT BREAKER] Page ${page.name} kích hoạt bảo vệ do Facebook yêu cầu xác nhận danh tính. Tạm ngưng auto-publish.`);
       }
 
-      if (currentRetries < 3) {
+      if (currentRetries < maxRetries) {
         await this.prisma.ztteam_reels.update({
           where: { id: reel.id },
           data: {
             post_retry_count: currentRetries,
-            error_log: `Lần thử ${currentRetries}/3 thất bại: ${extractedError}`,
+            error_log: `Lần thử ${currentRetries}/${maxRetries} thất bại: ${extractedError}`,
           }
         });
-        this.logger.log(`Reel ${reel.id} kept in COMPLETED status for next time slot retry (Attempt ${currentRetries}/3)`);
+        this.logger.log(`Reel ${reel.id} kept in COMPLETED status for next time slot retry (Attempt ${currentRetries}/${maxRetries})`);
       } else {
         await this.prisma.ztteam_reels.update({
           where: { id: reel.id },
@@ -541,7 +582,7 @@ export class ZTTeamPublisherCron {
             post_retry_count: currentRetries,
             error_log: isIdentityCheckpoint
               ? `[CIRCUIT BREAKER] Facebook yêu cầu Quản trị viên mở điện thoại xác minh danh tính (Subcode 4854002): ${extractedError}`
-              : `Lỗi đăng bài sau 3 lần thử: ${extractedError}`,
+              : `Lỗi đăng bài sau ${maxRetries} lần thử: ${extractedError}`,
           }
         });
 
@@ -714,9 +755,21 @@ export class ZTTeamPublisherCron {
         extractedError.includes('4854002') ||
         extractedError.includes('xác nhận danh tính') ||
         extractedError.includes('confirm your identity');
+      const isRateLimit =
+        extractedError.includes('Code 368') ||
+        extractedError.includes('1390008') ||
+        extractedError.includes('1404112') ||
+        extractedError.toLowerCase().includes('limit how often') ||
+        extractedError.toLowerCase().includes('try again later');
 
+      if (isRateLimit && page.fb_account_id) {
+        this.accountCooldownUntil.set(page.fb_account_id, Date.now() + 45 * 60 * 1000);
+        this.logger.warn(`[RATE LIMIT COOLDOWN] Tài khoản "${page?.fb_account?.name || page.fb_account_id}" bị giới hạn tần suất (Code 368). Tạm nghỉ 45 phút rồi đăng lại, giữ nguyên bài ${image.id}.`);
+      }
+
+      const maxRetries = isRateLimit ? 10 : 3;
       let currentRetries = (image.post_retry_count || 0) + 1;
-      this.logger.error(`Failed to auto-publish image ${image.id} (Attempt ${currentRetries}/3): ${extractedError}`);
+      this.logger.error(`Failed to auto-publish image ${image.id} (Attempt ${currentRetries}/${maxRetries}): ${extractedError}`);
 
       if (isIdentityCheckpoint) {
         /**
@@ -724,7 +777,7 @@ export class ZTTeamPublisherCron {
          * Meta yêu cầu xác nhận danh tính trên điện thoại.
          * Dừng thử lại ngay (set 3) và tạm dừng auto_publish trên Page để bảo vệ BM và các Page khác.
          */
-        currentRetries = 3;
+        currentRetries = maxRetries;
         await this.prisma.ztteam_pages.update({
           where: { id: page.id },
           data: {
@@ -735,15 +788,15 @@ export class ZTTeamPublisherCron {
         this.logger.warn(`[CIRCUIT BREAKER] Page ${page.name} kích hoạt bảo vệ do Facebook yêu cầu xác nhận danh tính. Tạm ngưng auto-publish.`);
       }
 
-      if (currentRetries < 3) {
+      if (currentRetries < maxRetries) {
         await this.prisma.ztteam_images.update({
           where: { id: image.id },
           data: {
             post_retry_count: currentRetries,
-            error_log: `Lần thử ${currentRetries}/3 thất bại: ${extractedError}`
+            error_log: `Lần thử ${currentRetries}/${maxRetries} thất bại: ${extractedError}`
           }
         });
-        this.logger.log(`Image ${image.id} kept in COMPLETED status for next time slot retry (Attempt ${currentRetries}/3)`);
+        this.logger.log(`Image ${image.id} kept in COMPLETED status for next time slot retry (Attempt ${currentRetries}/${maxRetries})`);
       } else {
         await this.prisma.ztteam_images.update({
           where: { id: image.id },
@@ -752,7 +805,7 @@ export class ZTTeamPublisherCron {
             post_retry_count: currentRetries,
             error_log: isIdentityCheckpoint
               ? `[CIRCUIT BREAKER] Facebook yêu cầu Quản trị viên mở điện thoại xác minh danh tính (Subcode 4854002): ${extractedError}`
-              : `Lỗi đăng ảnh sau 3 lần thử: ${extractedError}`
+              : `Lỗi đăng ảnh sau ${maxRetries} lần thử: ${extractedError}`
           }
         });
 

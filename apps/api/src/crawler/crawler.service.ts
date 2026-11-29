@@ -191,7 +191,7 @@ export class ZTTeamCrawlerService {
           include: { page: true },
         });
         for (const ls of linkedSources) {
-          if (ls.page && ls.page.is_active && !candidatePages.some(tp => tp.id === ls.page.id)) {
+          if (ls.page && ls.page.is_active && ls.page.auto_publish_enabled !== false && !candidatePages.some(tp => tp.id === ls.page.id)) {
             candidatePages.push(ls.page);
           }
         }
@@ -207,7 +207,7 @@ export class ZTTeamCrawlerService {
           include: { page: true },
         });
         for (const ls of linkedSources) {
-          if (ls.page && ls.page.is_active && !candidatePages.some(tp => tp.id === ls.page.id)) {
+          if (ls.page && ls.page.is_active && ls.page.auto_publish_enabled !== false && !candidatePages.some(tp => tp.id === ls.page.id)) {
             candidatePages.push(ls.page);
           }
         }
@@ -257,28 +257,76 @@ export class ZTTeamCrawlerService {
           imageId: alreadyAssignedImage.id,
         };
       } else if (candidatePages.length > 0) {
-        /** Round-Robin Độc Quyền: Chọn Fanpage lâu nhất chưa nhận bài mới để phân bổ */
+        /** Fair-Queue Round-Robin: Ưu tiên Page ít bài chờ đăng nhất -> ít bài đăng 24h nhất -> lâu nhất chưa nhận bài */
         let chosenPage = candidatePages[0];
         if (candidatePages.length > 1) {
-          const pageLastAssigned = await Promise.all(
-            candidatePages.map(async (p) => {
-              const lastImage = await this.prisma.ztteam_images.findFirst({
-                where: { page_id: p.id },
-                orderBy: { created_at: 'desc' },
-                select: { created_at: true }
-              });
-              return {
-                page: p,
-                lastTime: lastImage?.created_at ? new Date(lastImage.created_at).getTime() : 0,
-              };
-            })
+          const candidateIds = candidatePages.map(p => p.id);
+          const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+          const [queuedRows, posted24hRows, lastAssignedRows] = await Promise.all([
+            this.prisma.ztteam_images.groupBy({
+              by: ['page_id'],
+              where: {
+                page_id: { in: candidateIds },
+                is_posted: false,
+                status: 'COMPLETED',
+              },
+              _count: { id: true },
+            }),
+            this.prisma.ztteam_images.groupBy({
+              by: ['page_id'],
+              where: {
+                page_id: { in: candidateIds },
+                is_posted: true,
+                posted_at: { gte: since24h },
+              },
+              _count: { id: true },
+            }),
+            this.prisma.ztteam_images.groupBy({
+              by: ['page_id'],
+              where: {
+                page_id: { in: candidateIds },
+              },
+              _max: { created_at: true },
+            }),
+          ]);
+
+          const queuedMap = new Map<string, number>();
+          for (const r of queuedRows) {
+            if (r.page_id) queuedMap.set(r.page_id, r._count.id);
+          }
+          const posted24hMap = new Map<string, number>();
+          for (const r of posted24hRows) {
+            if (r.page_id) posted24hMap.set(r.page_id, r._count.id);
+          }
+          const lastAssignedMap = new Map<string, number>();
+          for (const r of lastAssignedRows) {
+            if (r.page_id && r._max.created_at) {
+              lastAssignedMap.set(r.page_id, new Date(r._max.created_at).getTime());
+            }
+          }
+
+          const rankedPages = candidatePages.map(p => ({
+            page: p,
+            queued: queuedMap.get(p.id) || 0,
+            posted24h: posted24hMap.get(p.id) || 0,
+            lastTime: lastAssignedMap.get(p.id) || 0,
+          }));
+
+          rankedPages.sort((a, b) => {
+            if (a.queued !== b.queued) return a.queued - b.queued;
+            if (a.posted24h !== b.posted24h) return a.posted24h - b.posted24h;
+            return a.lastTime - b.lastTime;
+          });
+
+          chosenPage = rankedPages[0].page;
+          this.logger.log(
+            `[Fair-Queue Round-Robin] Phân bổ bài #${wpResult.id} ("${storyTitle}") cho "${chosenPage.name}" (Đang chờ: ${rankedPages[0].queued}, Đăng 24h: ${rankedPages[0].posted24h})`
           );
-          /** Sắp xếp tăng dần theo lastTime: Page nào có lastTime nhỏ nhất (lâu nhất chưa nhận bài) sẽ đứng đầu */
-          pageLastAssigned.sort((a, b) => a.lastTime - b.lastTime);
-          chosenPage = pageLastAssigned[0].page;
+        } else {
+          this.logger.log(`[Round-Robin Độc Quyền] Phân bổ bài viết #${wpResult.id} ("${storyTitle}") duy nhất cho Fanpage: ${chosenPage.name} (${chosenPage.id})`);
         }
         targetPages.push(chosenPage);
-        this.logger.log(`[Round-Robin Độc Quyền] Phân bổ bài viết #${wpResult.id} ("${storyTitle}") duy nhất cho Fanpage: ${chosenPage.name} (${chosenPage.id})`);
       } else {
         /**
          * Nguồn cào này không có Fanpage nào liên kết active.

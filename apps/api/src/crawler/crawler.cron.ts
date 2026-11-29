@@ -51,11 +51,25 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
     this.logger.log('Starting Auto-Crawler Cron...');
 
     try {
-      const sources = await this.prisma.ztteam_crawl_sources.findMany({
-        where: { enabled: true },
-        include: { target_site: true },
-        take: 50, /** Batch limit */
-      });
+      const [unpostedBufferCount, activePagesCount, sources] = await Promise.all([
+        this.prisma.ztteam_images.count({
+          where: { is_posted: false, status: 'COMPLETED' },
+        }),
+        this.prisma.ztteam_pages.count({
+          where: { is_active: true, auto_publish_enabled: true },
+        }),
+        this.prisma.ztteam_crawl_sources.findMany({
+          where: { enabled: true },
+          include: { target_site: true },
+          take: 50, /** Batch limit */
+        }),
+      ]);
+
+      const targetBuffer = Math.max(400, activePagesCount * 2);
+      const allowBackfill = unpostedBufferCount < targetBuffer;
+      this.logger.log(
+        `[Buffer Check] Kho bài chờ đăng: ${unpostedBufferCount}/${targetBuffer} (200+ Page). Chế độ cào kho cũ (Backfill): ${allowBackfill ? 'BẬT (Đang bổ sung kho)' : 'TẠM NGHỈ (Đã đủ kho)'}`
+      );
 
       for (const source of sources) {
         if (!source.target_site) continue;
@@ -93,7 +107,7 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         this.logger.log(`Crawling source: ${source.source_url} for site: ${source.target_site.wp_url}`);
         
         try {
-          await this.ztteam_crawlSource(source);
+          await this.ztteam_crawlSource(source, false, allowBackfill);
         } catch (error: any) {
           this.logger.error(`Failed to crawl source ${source.id}: ${error.message}`);
         }
@@ -198,7 +212,8 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
    */
   public async ztteam_crawlSource(
     source: any,
-    isManualTrigger = false
+    isManualTrigger = false,
+    allowBackfill = true
   ): Promise<{ processedCount: number; freshFoundCount: number; scannedPagesCount: number }> {
     let maxArticlesPerCycle = 3;
     let maxScanPages = 200; // Mặc định quét sâu tối đa 200 trang phân trang
@@ -219,13 +234,24 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
       maxArticlesPerCycle = 3;
     }
 
-    // Nếu là chu kỳ cron tự động (chạy định kỳ 5-15p), giới hạn quét tối đa 30 trang để quét siêu tốc, không nghẽn luồng
+    // Nếu là chu kỳ cron tự động (chạy định kỳ 5-15p), giới hạn quét tối đa 30 trang mỗi lần để không nghẽn luồng
     if (!isManualTrigger) {
       maxScanPages = Math.min(maxScanPages, 30);
     }
 
     // Ngưỡng gom bài viết mới để đảm bảo kho bài dồi dào, không bị dừng sớm
     const targetPoolSize = Math.max(15, maxArticlesPerCycle * 3);
+    const cursorSettingKey = `crawler_cursor_${source.id}`;
+    let savedCursorPage = 4;
+    if (!isManualTrigger && allowBackfill) {
+      try {
+        const cursorRow = await this.prisma.ztteam_settings.findUnique({ where: { key: cursorSettingKey } });
+        if (cursorRow?.value) {
+          const parsed = parseInt(cursorRow.value, 10);
+          if (!isNaN(parsed) && parsed >= 4) savedCursorPage = parsed;
+        }
+      } catch (e) {}
+    }
 
     const urlsToFetch: string[] = [];
     const seenArticleSignatures = new Set<string>();
@@ -234,16 +260,24 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
     let explicitPageLinks: string[] = [];
     let detectedLoadMoreData: any = null;
     let wpRestAvailable: boolean | null = null;
+    let wpTotalPages = 0;
     let isRssSource = false;
     let scannedPagesCount = 0;
     let consecutiveEmptyPages = 0;
+    let inBackfillMode = false;
+    let backfillPagesScanned = 0;
+    let nextCursorToSave: number | null = null;
 
     this.logger.log(
-      `[Deep Crawler] Bắt đầu quét sâu nguồn: ${source.source_url} (Độ sâu tối đa: ${maxScanPages} trang, Mục tiêu bài/lần: ${maxArticlesPerCycle})`
+      `[Deep Crawler] Bắt đầu quét sâu nguồn: ${source.source_url} (Độ sâu tối đa: ${maxScanPages} trang, Mục tiêu bài/lần: ${maxArticlesPerCycle}, Cursor kho cũ: trang ${savedCursorPage})`
     );
 
-    for (let p = 1; p <= maxScanPages; p++) {
+    let p = 1;
+    while (scannedPagesCount < maxScanPages) {
       scannedPagesCount++;
+      if (inBackfillMode) {
+        backfillPagesScanned++;
+      }
 
       // Kiểm tra trạng thái nguồn: nếu người dùng tắt nguồn giữa chừng thì dừng ngay
       if (!isManualTrigger) {
@@ -264,10 +298,13 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         const wpResult = await this.fetcherService.ztteam_fetchWpRestApiPosts(source.source_url, p, 20);
         if (wpResult && wpResult.articles.length > 0) {
           wpRestAvailable = true;
+          if (wpResult.totalPages > 0) wpTotalPages = wpResult.totalPages;
           pageArticles = wpResult.articles;
-          this.logger.log(`[Trang ${p}/${maxScanPages}] WP REST API trả về ${pageArticles.length} bài viết (Tổng số trang: ${wpResult.totalPages})`);
+          this.logger.log(`[Trang ${p}${inBackfillMode ? ' (Backfill)' : ''}/${maxScanPages}] WP REST API trả về ${pageArticles.length} bài viết (Tổng số trang: ${wpResult.totalPages})`);
         } else if (p === 1) {
           wpRestAvailable = false;
+        } else if (wpResult && wpResult.totalPages > 0) {
+          wpTotalPages = wpResult.totalPages;
         }
       }
 
@@ -298,7 +335,7 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
           let targetPageUrl = '';
           if (p === 1) {
             targetPageUrl = source.source_url;
-          } else if (queuedNextPageUrl && !visitedPageUrls.has(queuedNextPageUrl)) {
+          } else if (!inBackfillMode && queuedNextPageUrl && !visitedPageUrls.has(queuedNextPageUrl)) {
             targetPageUrl = queuedNextPageUrl;
             queuedNextPageUrl = null;
           } else if (explicitPageLinks.length > 0) {
@@ -351,6 +388,9 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         this.logger.log(
           `[Trang ${p}/${maxScanPages}] Không tìm thấy bài viết nào (đã hết phân trang hoặc trang không tồn tại). Kết thúc quét sâu cho ${source.source_url}.`
         );
+        if (inBackfillMode) {
+          nextCursorToSave = 4; // Quay vòng lại đầu kho cũ
+        }
         break;
       }
 
@@ -360,6 +400,9 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         this.logger.log(
           `[Trang ${p}/${maxScanPages}] Nội dung trang này trùng lặp với trang trước (Website đã chuyển hướng về trang đầu). Kết thúc quét phân trang.`
         );
+        if (inBackfillMode) {
+          nextCursorToSave = 4;
+        }
         break;
       }
       seenArticleSignatures.add(pageSignature);
@@ -402,7 +445,7 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
       }
 
       this.logger.log(
-        `[Trang ${p}/${maxScanPages}] Quét được ${pageArticles.length} bài (${unCrawledOnThisPage.length} bài mới chưa cào). Tổng tích lũy: ${urlsToFetch.length + unCrawledOnThisPage.length} bài.`
+        `[Trang ${p}${inBackfillMode ? ' (Backfill)' : ''}/${maxScanPages}] Quét được ${pageArticles.length} bài (${unCrawledOnThisPage.length} bài mới chưa cào). Tổng tích lũy: ${urlsToFetch.length + unCrawledOnThisPage.length} bài.`
       );
 
       if (unCrawledOnThisPage.length > 0) {
@@ -410,11 +453,14 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         consecutiveEmptyPages = 0;
       } else {
         consecutiveEmptyPages++;
-        if (consecutiveEmptyPages >= 3 && !isManualTrigger) {
-          this.logger.log(
-            `[Deep Crawler] Đã qua ${consecutiveEmptyPages} trang liên tiếp toàn bài cũ đã cào. Dừng quét sớm để tối ưu tốc độ và chuyển sang xử lý bài.`
-          );
-          break;
+      }
+
+      if (inBackfillMode) {
+        // Nếu đang quét kho cũ: lưu lại trang kế tiếp nếu chưa đủ hoặc giữ nguyên trang hiện tại nếu còn nhiều bài chưa xử lý hết
+        const remainingUnusedOnPage = Math.max(0, unCrawledOnThisPage.length - maxArticlesPerCycle);
+        nextCursorToSave = remainingUnusedOnPage >= 3 ? p : p + 1;
+        if (wpTotalPages > 0 && nextCursorToSave > wpTotalPages) {
+          nextCursorToSave = 4;
         }
       }
 
@@ -425,6 +471,51 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         );
         break;
       }
+
+      // Khi trang đầu đã cào sạch (2 trang liên tiếp trống) và đang cần bổ sung kho (allowBackfill), nhảy tới con trỏ kho cũ
+      if (!isManualTrigger && !inBackfillMode && consecutiveEmptyPages >= 2) {
+        if (allowBackfill && (wpTotalPages === 0 || wpTotalPages >= 4)) {
+          inBackfillMode = true;
+          consecutiveEmptyPages = 0;
+          let jumpPage = savedCursorPage;
+          if (wpTotalPages > 0 && jumpPage > wpTotalPages) {
+            jumpPage = 4;
+          }
+          if (jumpPage <= p) {
+            jumpPage = p + 1;
+          }
+          this.logger.log(
+            `[Backfill Cursor] Trang 1-${p} đã cào sạch -> Nhảy thẳng đến kho bài cũ trang ${jumpPage}${wpTotalPages ? `/${wpTotalPages}` : ''} để bổ sung đủ bài cho 200 Page!`
+          );
+          p = jumpPage;
+          continue;
+        } else if (consecutiveEmptyPages >= 3) {
+          this.logger.log(
+            `[Deep Crawler] Đã qua ${consecutiveEmptyPages} trang liên tiếp toàn bài cũ đã cào. Dừng quét sớm để tối ưu tốc độ.`
+          );
+          break;
+        }
+      }
+
+      // Trong chế độ Backfill, chỉ quét tối đa 6 trang mỗi chu kỳ cron để không tốn thời gian, lần sau quét tiếp từ cursor
+      if (inBackfillMode && backfillPagesScanned >= 6) {
+        this.logger.log(
+          `[Backfill Cursor] Đã quét 6 trang kho cũ trong chu kỳ này (Lưu con trỏ tại trang ${nextCursorToSave || p + 1} cho lần sau).`
+        );
+        break;
+      }
+
+      p++;
+    }
+
+    if (nextCursorToSave !== null && !isManualTrigger) {
+      try {
+        await this.prisma.ztteam_settings.upsert({
+          where: { key: cursorSettingKey },
+          create: { key: cursorSettingKey, value: String(nextCursorToSave) },
+          update: { value: String(nextCursorToSave) },
+        });
+      } catch (e) {}
     }
 
     if (urlsToFetch.length === 0) {

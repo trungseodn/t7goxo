@@ -80,7 +80,7 @@ export class ZTTeamRenderCron implements OnApplicationBootstrap {
 
   /**
    * ZTTeam: Tự động nhặt các bài viết CHƯA ĐĂNG có video_status = 'PENDING' để Render Video Hook 10s
-   * Tối đa 2 video mỗi phút để chạy ngầm êm ái, không làm quá tải CPU/RAM trên VPS
+   * Tối đa 5 video mỗi phút để đáp ứng kịp sản lượng đăng bài của 200+ Fanpage
    */
   private async ztteam_autoRenderPendingVideos() {
     try {
@@ -101,7 +101,7 @@ export class ZTTeamRenderCron implements OnApplicationBootstrap {
         },
         include: { page: true },
         orderBy: { created_at: 'asc' },
-        take: 3,
+        take: 5,
       });
 
       if (pendingImages.length === 0) return;
