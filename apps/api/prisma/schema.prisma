@@ -309,7 +309,7 @@ model ztteam_images {
   @@index([video_status, is_posted, created_at])
   @@index([is_posted, comment_step, posted_at])
   @@index([wp_post_url])
-  @@index([wp_post_title])
+  @@index([wp_post_title], type: Hash)
 }
 
 /** Tracks which posts have been used for images on each page */
