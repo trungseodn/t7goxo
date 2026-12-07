@@ -56,7 +56,12 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
           where: { is_posted: false, status: 'COMPLETED' },
         }),
         this.prisma.ztteam_pages.count({
-          where: { is_active: true, auto_publish_enabled: true },
+          where: {
+            is_active: true,
+            auto_publish_enabled: true,
+            token_status: { not: 'expired' },
+            fb_account: { status: 'active' },
+          },
         }),
         this.prisma.ztteam_crawl_sources.findMany({
           where: { enabled: true },
@@ -65,10 +70,10 @@ export class ZTTeamCrawlerCron implements OnApplicationBootstrap {
         }),
       ]);
 
-      const targetBuffer = Math.max(400, activePagesCount * 2);
+      const targetBuffer = Math.max(250, activePagesCount * 2);
       const allowBackfill = unpostedBufferCount < targetBuffer;
       this.logger.log(
-        `[Buffer Check] Kho bài chờ đăng: ${unpostedBufferCount}/${targetBuffer} (200+ Page). Chế độ cào kho cũ (Backfill): ${allowBackfill ? 'BẬT (Đang bổ sung kho)' : 'TẠM NGHỈ (Đã đủ kho)'}`
+        `[Buffer Check] Kho bài chờ đăng: ${unpostedBufferCount}/${targetBuffer} (${activePagesCount} Page). Chế độ cào kho cũ (Backfill): ${allowBackfill ? 'BẬT (Đang bổ sung kho)' : 'TẠM NGHỈ (Đã đủ kho)'}`
       );
 
       for (const source of sources) {

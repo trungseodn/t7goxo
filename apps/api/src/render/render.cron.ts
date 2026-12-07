@@ -80,11 +80,11 @@ export class ZTTeamRenderCron implements OnApplicationBootstrap {
 
   /**
    * ZTTeam: Tự động nhặt các bài viết CHƯA ĐĂNG có video_status = 'PENDING' để Render Video Hook 10s
-   * Tối đa 5 video mỗi phút để đáp ứng kịp sản lượng đăng bài của 200+ Fanpage
+   * Tối đa 2 video mỗi phút để giảm tải CPU VPS nhưng vẫn đáp ứng 2,880 video/ngày
    */
   private async ztteam_autoRenderPendingVideos() {
     try {
-      /** ZTTeam: Chỉ tự động render Hook Video cho các Page cấu hình hook_image hoặc text_story. TUYỆT ĐỐI không chạm vào bài của Page Muse! */
+      /** ZTTeam: Chỉ tự động render Hook Video cho các Page active cấu hình hook_image hoặc text_story. TUYỆT ĐỐI không chạm vào bài của Page Muse! */
       const pendingImages = await this.prisma.ztteam_images.findMany({
         where: {
           is_posted: false,
@@ -94,6 +94,9 @@ export class ZTTeamRenderCron implements OnApplicationBootstrap {
             { page_id: null },
             {
               page: {
+                is_active: true,
+                token_status: { not: 'expired' },
+                fb_account: { status: 'active' },
                 video_engine: { in: ['hook_image', 'text_story'] },
               },
             },
@@ -101,7 +104,7 @@ export class ZTTeamRenderCron implements OnApplicationBootstrap {
         },
         include: { page: true },
         orderBy: { created_at: 'asc' },
-        take: 5,
+        take: 2,
       });
 
       if (pendingImages.length === 0) return;

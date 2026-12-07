@@ -1914,7 +1914,8 @@ export class ZTTeamFacebookService {
    */
   async ztteam_deletePage(pageId: string, userId: string) {
     const fs = require('fs');
-    const { ztteam_getReelsPath, ztteam_getImagesPath } = require('../common/ztteam_storage.util');
+    const path = require('path');
+    const { ztteam_getReelsPath, ztteam_getImagesPath, ztteam_getVideosPath } = require('../common/ztteam_storage.util');
 
     /** Kiểm tra page tồn tại và thuộc quyền user (hỗ trợ cả fb_page_id và id) */
     const page = await this.prisma.ztteam_pages.findFirst({
@@ -1945,10 +1946,13 @@ export class ZTTeamFacebookService {
           owner_user_id: userId,
         },
       },
+      include: { fb_account: true },
       orderBy: { id: 'asc' },
     });
 
-    const activeRemainingPages = allRemainingPages.filter(p => p.is_active !== false);
+    const activeRemainingPages = allRemainingPages.filter(
+      p => p.is_active !== false && p.token_status === 'active' && p.fb_account?.status === 'active'
+    );
     const targetCandidatePages = activeRemainingPages.length > 0 ? activeRemainingPages : allRemainingPages;
 
     let deletedPostedImagesCount = 0;
@@ -1972,6 +1976,10 @@ export class ZTTeamFacebookService {
         if (fs.existsSync(imageDir)) {
           fs.rmSync(imageDir, { recursive: true, force: true });
         }
+        if (image.video_url && image.video_url.startsWith('/storage/videos/')) {
+          const oldVideoPath = ztteam_getVideosPath(path.basename(image.video_url));
+          if (fs.existsSync(oldVideoPath)) fs.unlinkSync(oldVideoPath);
+        }
       } catch (e) {
         this.logger.warn(`Error deleting posted image files for ${image.id}`, e);
       }
@@ -1990,9 +1998,22 @@ export class ZTTeamFacebookService {
           const targetPage = targetCandidatePages[i % targetCandidatePages.length];
           const image = unpostedImages[i];
 
+          /** Xóa video cũ nếu có vì video text_story/hook_image chứa tên + avatar Page cũ */
+          if (image.video_url && image.video_url.startsWith('/storage/videos/')) {
+            try {
+              const oldVideoPath = ztteam_getVideosPath(path.basename(image.video_url));
+              if (fs.existsSync(oldVideoPath)) fs.unlinkSync(oldVideoPath);
+            } catch (e) {}
+          }
+
           await this.prisma.ztteam_images.update({
             where: { id: image.id },
-            data: { page_id: targetPage.id },
+            data: {
+              page_id: targetPage.id,
+              ...(image.video_url ? { video_url: null, video_status: 'PENDING' } : {}),
+              post_retry_count: 0,
+              error_log: null,
+            },
           });
 
           /** Đồng bộ image_history sang Fanpage mới để tránh crawl trùng lặp */

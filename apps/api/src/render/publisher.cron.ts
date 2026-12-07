@@ -75,22 +75,34 @@ export class ZTTeamPublisherCron {
 
     try {
 
-      /** 1. Tìm các Reel đã render xong đang chờ đăng (xếp theo thời gian tạo cũ nhất trước) */
+      /** 1. Tìm các Reel đã render xong đang chờ đăng (chỉ lấy Page & FB Account đang active, không expired) */
       const pendingReels = await this.prisma.ztteam_reels.findMany({
         where: {
           status: 'COMPLETED',
           is_posted: false,
-          source_type: { not: 'TIKTOK_CLONE' }
+          source_type: { not: 'TIKTOK_CLONE' },
+          page: {
+            is_active: true,
+            auto_publish_enabled: true,
+            token_status: { not: 'expired' },
+            fb_account: { status: 'active' },
+          },
         },
         include: { page: { include: { fb_account: true } } },
         orderBy: { created_at: 'asc' },
       });
 
-      /** 2. Tìm các Ảnh đã tạo xong đang chờ đăng (xếp theo thời gian tạo cũ nhất trước) */
+      /** 2. Tìm các Ảnh đã tạo xong đang chờ đăng (chỉ lấy Page & FB Account đang active, không expired) */
       const pendingImages = await this.prisma.ztteam_images.findMany({
         where: {
           status: 'COMPLETED',
           is_posted: false,
+          page: {
+            is_active: true,
+            auto_publish_enabled: true,
+            token_status: { not: 'expired' },
+            fb_account: { status: 'active' },
+          },
         },
         include: { page: { include: { fb_account: true } } },
         orderBy: { created_at: 'asc' },
@@ -100,7 +112,7 @@ export class ZTTeamPublisherCron {
         return;
       }
 
-      /** 3. Tập hợp danh sách các Page có bài chờ đăng */
+      /** 3. Tập hợp danh sách các Page đủ điều kiện cơ bản (active, không cooldown) */
       const pagesMap = new Map<string, any>();
       for (const reel of pendingReels) {
         if (reel.page && !pagesMap.has(reel.page_id)) {
@@ -114,6 +126,61 @@ export class ZTTeamPublisherCron {
       }
 
       const now = new Date();
+      const eligiblePageIds: string[] = [];
+      for (const [pageId, page] of pagesMap.entries()) {
+        if (page.auto_publish_enabled === false || page.is_active === false) continue;
+        if (page.token_status === 'expired' || page.fb_account?.status !== 'active') continue;
+        const cooldownEnd = page.fb_account_id ? this.accountCooldownUntil.get(page.fb_account_id) : undefined;
+        if (cooldownEnd && Date.now() < cooldownEnd) continue;
+        eligiblePageIds.push(pageId);
+      }
+
+      if (eligiblePageIds.length === 0) {
+        return;
+      }
+
+      /** 3.1 Batch query 1 lần cho toàn bộ Page thay vì N*4 query tuần tự */
+      const tenMinutesAgo = new Date(now.getTime() - 10 * 60 * 1000);
+      const [lastReelsByPage, lastImagesByPage, recentFailedImages, recentFailedReels] = await Promise.all([
+        this.prisma.ztteam_reels.groupBy({
+          by: ['page_id'],
+          where: { page_id: { in: eligiblePageIds }, is_posted: true },
+          _max: { posted_at: true, created_at: true },
+        }),
+        this.prisma.ztteam_images.groupBy({
+          by: ['page_id'],
+          where: { page_id: { in: eligiblePageIds }, is_posted: true },
+          _max: { posted_at: true, created_at: true },
+        }),
+        this.prisma.ztteam_images.groupBy({
+          by: ['page_id'],
+          where: { page_id: { in: eligiblePageIds }, status: 'FAILED', updated_at: { gte: tenMinutesAgo } },
+          _count: { id: true },
+        }),
+        this.prisma.ztteam_reels.groupBy({
+          by: ['page_id'],
+          where: { page_id: { in: eligiblePageIds }, status: 'FAILED', updated_at: { gte: tenMinutesAgo } },
+          _count: { id: true },
+        }),
+      ]);
+
+      const lastReelTimeMap = new Map<string, Date>();
+      for (const row of lastReelsByPage) {
+        const dt = row._max.posted_at || row._max.created_at;
+        if (row.page_id && dt) lastReelTimeMap.set(row.page_id, new Date(dt));
+      }
+      const lastImageTimeMap = new Map<string, Date>();
+      for (const row of lastImagesByPage) {
+        const dt = row._max.posted_at || row._max.created_at;
+        if (row.page_id && dt) lastImageTimeMap.set(row.page_id, new Date(dt));
+      }
+      const recentFailedPageIds = new Set<string>();
+      for (const row of recentFailedImages) {
+        if (row.page_id && row._count.id > 0) recentFailedPageIds.add(row.page_id);
+      }
+      for (const row of recentFailedReels) {
+        if (row.page_id && row._count.id > 0) recentFailedPageIds.add(row.page_id);
+      }
 
       /** 4. Duyệt các Page để lọc ra danh sách bài viết ứng viên đủ điều kiện xuất bản */
       const eligibleCandidates: Array<{
@@ -123,68 +190,27 @@ export class ZTTeamPublisherCron {
         itemCreatedAt: number;
       }> = [];
 
-      for (const [pageId, page] of pagesMap.entries()) {
-        const { auto_publish_enabled, schedule_mode, schedule_fixed_times, schedule_immediate_gap_minutes, post_format } = page;
+      for (const pageId of eligiblePageIds) {
+        const page = pagesMap.get(pageId);
+        const { schedule_mode, schedule_fixed_times, schedule_immediate_gap_minutes, post_format } = page;
 
-        /** Nếu Page đang tắt tự động đăng bài hoặc bị vô hiệu hóa thì bỏ qua */
-        if (auto_publish_enabled === false || page.is_active === false) {
-          continue;
-        }
-
-        /** Nếu FB Account chứa Page đang trong thời gian tạm nghỉ chống Code 368 thì bỏ qua */
-        const cooldownEnd = page.fb_account_id ? this.accountCooldownUntil.get(page.fb_account_id) : undefined;
-        if (cooldownEnd && Date.now() < cooldownEnd) {
-          continue;
-        }
-
-        /** 1. Lấy bài đăng THÀNH CÔNG gần nhất (is_posted = true) của Page này để tính khoảng cách thời gian theo posted_at thực tế */
-        const lastPostedReel = await this.prisma.ztteam_reels.findFirst({
-          where: {
-            page_id: pageId,
-            is_posted: true,
-          },
-          orderBy: { posted_at: 'desc' },
-        });
-        const lastPostedImage = await this.prisma.ztteam_images.findFirst({
-          where: {
-            page_id: pageId,
-            is_posted: true,
-          },
-          orderBy: { posted_at: 'desc' },
-        });
-
+        /** 1. Lấy thời điểm đăng THÀNH CÔNG gần nhất từ kết quả batch */
         let lastPostTime: Date | null = null;
         let lastPostType: 'reel' | 'image' | null = null;
 
-        if (lastPostedReel && (lastPostedReel.posted_at || lastPostedReel.created_at)) {
-          lastPostTime = new Date(lastPostedReel.posted_at || lastPostedReel.created_at);
+        const reelTime = lastReelTimeMap.get(pageId);
+        if (reelTime) {
+          lastPostTime = reelTime;
           lastPostType = 'reel';
         }
-        if (lastPostedImage && (lastPostedImage.posted_at || lastPostedImage.created_at)) {
-          const imageTime = new Date(lastPostedImage.posted_at || lastPostedImage.created_at);
-          if (!lastPostTime || imageTime > lastPostTime) {
-            lastPostTime = imageTime;
-            lastPostType = 'image';
-          }
+        const imageTime = lastImageTimeMap.get(pageId);
+        if (imageTime && (!lastPostTime || imageTime > lastPostTime)) {
+          lastPostTime = imageTime;
+          lastPostType = 'image';
         }
 
         /** 2. Kiểm tra nếu Page có bài thất bại (FAILED) trong 10 phút qua -> Giãn cách an toàn để tránh spam Facebook */
-        const tenMinutesAgo = new Date(now.getTime() - 10 * 60 * 1000);
-        const recentFailed = await this.prisma.ztteam_images.findFirst({
-          where: {
-            page_id: pageId,
-            status: 'FAILED',
-            updated_at: { gte: tenMinutesAgo },
-          },
-        }) || await this.prisma.ztteam_reels.findFirst({
-          where: {
-            page_id: pageId,
-            status: 'FAILED',
-            updated_at: { gte: tenMinutesAgo },
-          },
-        });
-
-        if (recentFailed) {
+        if (recentFailedPageIds.has(pageId)) {
           this.logger.log(`Page ${page.name}: Có bài vừa thất bại trong 10 phút qua -> Tạm hoãn 10 phút để bảo vệ tài khoản.`);
           continue;
         }
@@ -394,6 +420,12 @@ export class ZTTeamPublisherCron {
         const { selectedItem, page } = candidate;
         const accId = page.fb_account_id || page.id;
 
+        const liveCooldownEnd = page.fb_account_id ? this.accountCooldownUntil.get(page.fb_account_id) : undefined;
+        if (liveCooldownEnd && Date.now() < liveCooldownEnd) {
+          this.logger.warn(`[ZTTeam Global Dispatcher] Bỏ qua Page ${page.name} vì FB Account đang tạm nghỉ chống Code 368.`);
+          continue;
+        }
+
         if (dispatchedCount > 0) {
           const gapMs = lastAccountId === accId ? 5000 : 2500;
           this.logger.log(`[ZTTeam Global Dispatcher] Giãn cách bảo vệ Meta (${gapMs / 1000}s) trước khi xuất bản Page tiếp theo...`);
@@ -528,6 +560,13 @@ export class ZTTeamPublisherCron {
       this.logger.log(`Reel ${reel.id} successfully auto-published to page ${page.name}`);
     } catch (error: any) {
       const extractedError = ztteam_extractErrorMessage(error);
+      const isAppDeleted =
+        extractedError.includes('Application has been deleted') ||
+        extractedError.includes('Error validating application');
+      const isAppDeletedOrExpiredToken =
+        isAppDeleted ||
+        extractedError.includes('Error validating access token') ||
+        extractedError.includes('Session has expired');
       const isIdentityCheckpoint =
         extractedError.includes('4854002') ||
         extractedError.includes('xác nhận danh tính') ||
@@ -538,6 +577,25 @@ export class ZTTeamPublisherCron {
         extractedError.includes('1404112') ||
         extractedError.toLowerCase().includes('limit how often') ||
         extractedError.toLowerCase().includes('try again later');
+
+      if (isAppDeletedOrExpiredToken) {
+        await this.prisma.ztteam_pages.update({
+          where: { id: page.id },
+          data: { token_status: 'expired' },
+        }).catch(() => {});
+        if (isAppDeleted && page.fb_account_id) {
+          await this.prisma.ztteam_fb_accounts.update({
+            where: { id: page.fb_account_id },
+            data: { status: 'expired' },
+          }).catch(() => {});
+        }
+        await this.prisma.ztteam_reels.update({
+          where: { id: reel.id },
+          data: { error_log: `[TOKEN EXPIRED] ${extractedError}` },
+        }).catch(() => {});
+        this.logger.warn(`[TOKEN/APP EXPIRED] Page ${page.name} gặp lỗi App/Token (${extractedError}). Đã đánh dấu token_status='expired' để dừng spam API, giữ nguyên reel ${reel.id}.`);
+        return;
+      }
 
       if (isRateLimit && page.fb_account_id) {
         this.accountCooldownUntil.set(page.fb_account_id, Date.now() + 45 * 60 * 1000);
@@ -751,6 +809,13 @@ export class ZTTeamPublisherCron {
       this.eventEmitter.emit('image.posted', { imageId: image.id, pageId: page.id });
     } catch (error: any) {
       const extractedError = ztteam_extractErrorMessage(error);
+      const isAppDeleted =
+        extractedError.includes('Application has been deleted') ||
+        extractedError.includes('Error validating application');
+      const isAppDeletedOrExpiredToken =
+        isAppDeleted ||
+        extractedError.includes('Error validating access token') ||
+        extractedError.includes('Session has expired');
       const isIdentityCheckpoint =
         extractedError.includes('4854002') ||
         extractedError.includes('xác nhận danh tính') ||
@@ -761,6 +826,25 @@ export class ZTTeamPublisherCron {
         extractedError.includes('1404112') ||
         extractedError.toLowerCase().includes('limit how often') ||
         extractedError.toLowerCase().includes('try again later');
+
+      if (isAppDeletedOrExpiredToken) {
+        await this.prisma.ztteam_pages.update({
+          where: { id: page.id },
+          data: { token_status: 'expired' },
+        }).catch(() => {});
+        if (isAppDeleted && page.fb_account_id) {
+          await this.prisma.ztteam_fb_accounts.update({
+            where: { id: page.fb_account_id },
+            data: { status: 'expired' },
+          }).catch(() => {});
+        }
+        await this.prisma.ztteam_images.update({
+          where: { id: image.id },
+          data: { error_log: `[TOKEN EXPIRED] ${extractedError}` },
+        }).catch(() => {});
+        this.logger.warn(`[TOKEN/APP EXPIRED] Page ${page.name} gặp lỗi App/Token (${extractedError}). Đã đánh dấu token_status='expired' để dừng spam API, giữ nguyên bài ${image.id}.`);
+        return;
+      }
 
       if (isRateLimit && page.fb_account_id) {
         this.accountCooldownUntil.set(page.fb_account_id, Date.now() + 45 * 60 * 1000);
@@ -870,7 +954,10 @@ export class ZTTeamPublisherCron {
           comment_step: 0,
           posted_at: { gte: oneDayAgo, lte: oneHourAgo },
           page: {
-            link_mode: 'delayed_2step'
+            link_mode: 'delayed_2step',
+            is_active: true,
+            token_status: 'active',
+            fb_account: { status: 'active' },
           }
         },
         include: {
@@ -971,7 +1058,12 @@ export class ZTTeamPublisherCron {
           is_posted: true,
           comment_step: 1,
           hook_comment_id: { not: null },
-          hook_comment_at: { gte: threeDaysAgo }
+          hook_comment_at: { gte: threeDaysAgo },
+          page: {
+            is_active: true,
+            token_status: 'active',
+            fb_account: { status: 'active' },
+          }
         },
         include: {
           page: {
@@ -1160,7 +1252,10 @@ export class ZTTeamPublisherCron {
           link_injected: false,
           posted_at: { gte: sevenDaysAgo },
           page: {
-            link_mode: 'view_threshold'
+            link_mode: 'view_threshold',
+            is_active: true,
+            token_status: 'active',
+            fb_account: { status: 'active' },
           }
         },
         include: {
@@ -1184,7 +1279,10 @@ export class ZTTeamPublisherCron {
           link_injected: false,
           posted_at: { gte: sevenDaysAgo },
           page: {
-            link_mode: 'view_threshold'
+            link_mode: 'view_threshold',
+            is_active: true,
+            token_status: 'active',
+            fb_account: { status: 'active' },
           }
         },
         include: {
@@ -1228,17 +1326,33 @@ export class ZTTeamPublisherCron {
         const { page, reels, images } = group;
         if (!page.page_token_encrypted || !page.fb_page_id) continue;
 
-        // Batch lấy metrics của các video gần nhất trên fanpage
-        const recentMetrics = await this.facebookService.ztteam_getPageRecentVideoMetrics(page.fb_page_id, 100);
+        try {
+          // Batch lấy metrics của các video gần nhất trên fanpage
+          const recentMetrics = await this.facebookService.ztteam_getPageRecentVideoMetrics(page.fb_page_id, 100);
 
-        // Xử lý từng Reel
-        for (const reel of reels) {
-          await this.ztteam_processSinglePostViewThreshold(reel, page, recentMetrics, 'reel');
-        }
+          // Xử lý từng Reel
+          for (const reel of reels) {
+            await this.ztteam_processSinglePostViewThreshold(reel, page, recentMetrics, 'reel');
+          }
 
-        // Xử lý từng Image Video
-        for (const img of images) {
-          await this.ztteam_processSinglePostViewThreshold(img, page, recentMetrics, 'image');
+          // Xử lý từng Image Video
+          for (const img of images) {
+            await this.ztteam_processSinglePostViewThreshold(img, page, recentMetrics, 'image');
+          }
+        } catch (pageErr: any) {
+          const msg = pageErr?.response?.data?.error?.message || pageErr?.message || '';
+          this.logger.warn(`[View-Based Link] Lỗi lấy metrics Page ${page.name}: ${msg}`);
+          if (
+            msg.includes('Application has been deleted') ||
+            msg.includes('Error validating application') ||
+            msg.includes('Error validating access token') ||
+            msg.includes('Session has expired')
+          ) {
+            await this.prisma.ztteam_pages.update({
+              where: { id: page.id },
+              data: { token_status: 'expired' },
+            }).catch(() => {});
+          }
         }
       }
     } catch (error: any) {

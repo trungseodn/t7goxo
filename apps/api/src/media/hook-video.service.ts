@@ -1014,10 +1014,10 @@ export class ZTTeamHookVideoService {
         const outputVideoPath = path.join(videosDir, outputFilename);
         const duration = 10;
 
-        // Video chữ tĩnh 100% không zoom chậm, hình ảnh sắc nét, viền và chữ đứng yên vững chắc (tối ưu CPU: nice -n 15, 2 threads, preset veryfast, timeout 60s)
+        // Video chữ tĩnh 100% không zoom chậm, hình ảnh sắc nét, viền và chữ đứng yên vững chắc (tối ưu CPU: nice -n 15, 1 thread, preset veryfast, timeout 60s)
         const isLinux = process.platform === 'linux';
         const nicePrefix = isLinux ? 'nice -n 15 ' : '';
-        const ffmpegCmd = `${nicePrefix}ffmpeg -y -threads 2 -loop 1 -t ${duration} -i "${framePngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[1:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.5,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.85[aout]" -map 0:v -map "[aout]" -c:v libx264 -crf 18 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
+        const ffmpegCmd = `${nicePrefix}ffmpeg -y -threads 1 -loop 1 -t ${duration} -i "${framePngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[1:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.5,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.85[aout]" -map 0:v -map "[aout]" -c:v libx264 -crf 18 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
 
         await new Promise<void>((resolve, reject) => {
           exec(ffmpegCmd, { maxBuffer: 1024 * 1024 * 30, timeout: 60000, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
@@ -1365,7 +1365,7 @@ export class ZTTeamHookVideoService {
 
       const isLinux = process.platform === 'linux';
       const nicePrefix = isLinux ? 'nice -n 15 ' : '';
-      const ffmpegCmd = `${nicePrefix}ffmpeg -y -threads 2 -loop 1 -t ${duration} -i "${sourceImagePath}" -loop 1 -t ${duration} -i "${overlayPngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1+0.035*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2[fg];color=c=#011114:s=1080x1920:d=${duration}[base];[base][fg]overlay=0:0[with_img];[with_img][1:v]overlay=0:0[vout];[2:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.4,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.9[aout]" -map "[vout]" -map "[aout]" -c:v libx264 -crf 18 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
+      const ffmpegCmd = `${nicePrefix}ffmpeg -y -threads 1 -loop 1 -t ${duration} -i "${sourceImagePath}" -loop 1 -t ${duration} -i "${overlayPngPath}" -t ${duration} -i "${audioPath}" -filter_complex "[0:v]scale=1080:774:force_original_aspect_ratio=increase,crop=1080:774:(in_w-1080)/2:(in_h-774)/2,scale='1080*(1+0.035*t/${duration})':-1:eval=frame:flags=bicubic,crop=1080:774:(in_w-1080)/2:(in_h-774)/2[fg];color=c=#011114:s=1080x1920:d=${duration}[base];[base][fg]overlay=0:0[with_img];[with_img][1:v]overlay=0:0[vout];[2:a]atrim=0:${duration},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.4,afade=t=out:st=${duration - 1.5}:d=1.5,volume=0.9[aout]" -map "[vout]" -map "[aout]" -c:v libx264 -crf 18 -preset veryfast -pix_fmt yuv420p -r 30 -b:v 8M -maxrate 12M -bufsize 16M -c:a aac -b:a 192k -t ${duration} "${outputVideoPath}"`;
 
       await new Promise<void>((resolve, reject) => {
         exec(ffmpegCmd, { maxBuffer: 1024 * 1024 * 30, timeout: 60000, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
@@ -1448,40 +1448,60 @@ export class ZTTeamHookVideoService {
    * 1. Xoá các video rác (file .mp4 trong storage/videos không thuộc về bài viết nào trong DB)
    * 2. Xoá các file ảnh nguồn tạm trong storage/images/source-originals cũ hơn 1 giờ
    * 3. Xoá video của các bài đã đăng thành công lên Fanpage hơn 3 ngày trước (Facebook đã lưu trữ video)
-   * 4. Dọn sạch các thư mục temp_hook_render còn sót lại
+   * 4. Xoá file source_original.png & thư mục temp_hook_render của bài đã đăng hoặc đã render video xong (> 24h)
+   * 5. Dọn sạch thư mục storage/images/<id> của các bài POSTED / FAILED đã cũ hơn 7 ngày
    */
   async ztteam_cleanStorageMaintenance(): Promise<{ freedMb: number }> {
     this.logger.log('[Storage Maintenance] Bắt đầu quét dọn định kỳ bộ nhớ đĩa...');
     let totalFreedBytes = 0;
 
     try {
-      // 1. Quét dọn video mồ côi trong storage/videos
+      const getDirSize = (dirPath: string): number => {
+        let size = 0;
+        try {
+          for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+            const fullPath = path.join(dirPath, entry.name);
+            if (entry.isDirectory()) size += getDirSize(fullPath);
+            else size += fs.statSync(fullPath).size;
+          }
+        } catch (e) {}
+        return size;
+      };
+
+      // 1 & 3. Quét dọn storage/videos: xóa video mồ côi (>1h) và video của bài đã đăng / FAILED (>3 ngày)
       const videosDir = ztteam_getVideosPath();
       if (fs.existsSync(videosDir)) {
-        const activeImages = await this.prisma.ztteam_images.findMany({
+        const allDbVideos = await this.prisma.ztteam_images.findMany({
           where: { video_url: { not: null } },
-          select: { video_url: true },
+          select: { video_url: true, is_posted: true, status: true },
         });
-        const activeBasenames = new Set(
-          activeImages
-            .map(img => img.video_url ? path.basename(img.video_url) : '')
-            .filter(Boolean)
-        );
+        const allBasenames = new Set<string>();
+        const keepUnpostedBasenames = new Set<string>();
+        for (const img of allDbVideos) {
+          const base = img.video_url ? path.basename(img.video_url) : '';
+          if (!base) continue;
+          allBasenames.add(base);
+          if (!img.is_posted && img.status !== 'FAILED') {
+            keepUnpostedBasenames.add(base);
+          }
+        }
 
         const videoFiles = fs.readdirSync(videosDir);
         const now = Date.now();
+        const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
         for (const file of videoFiles) {
           if (!file.endsWith('.mp4')) continue;
-          if (!activeBasenames.has(file)) {
-            const filePath = path.join(videosDir, file);
-            try {
-              const stat = fs.statSync(filePath);
-              if (now - stat.mtimeMs > 3600000) {
-                totalFreedBytes += stat.size;
-                fs.unlinkSync(filePath);
-              }
-            } catch (e) { }
-          }
+          const filePath = path.join(videosDir, file);
+          try {
+            const stat = fs.statSync(filePath);
+            const ageMs = now - stat.mtimeMs;
+            const isOrphan = !allBasenames.has(file) && ageMs > 3600000;
+            const isArchivedPostedOrFailed = allBasenames.has(file) && !keepUnpostedBasenames.has(file) && ageMs > threeDaysMs;
+            if (isOrphan || isArchivedPostedOrFailed) {
+              totalFreedBytes += stat.size;
+              fs.unlinkSync(filePath);
+            }
+          } catch (e) {}
         }
       }
 
@@ -1498,32 +1518,77 @@ export class ZTTeamHookVideoService {
               totalFreedBytes += stat.size;
               fs.unlinkSync(filePath);
             }
-          } catch (e) { }
+          } catch (e) {}
         }
       }
 
-      // 3. Xoá video của bài viết đã đăng lên Fanpage hơn 3 ngày trước
-      const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
-      const postedImagesWithVideos = await this.prisma.ztteam_images.findMany({
-        where: {
-          is_posted: true,
-          video_url: { not: null },
-          updated_at: { lt: threeDaysAgo },
-        },
-        select: { id: true, video_url: true },
-        take: 200,
-      });
+      // 4 & 5. Quét trực tiếp thư mục storage/images theo lô để dọn ảnh mồ côi, source_original.png (>24h), và folder đã đăng/lỗi (>7 ngày)
+      const imagesRootDir = ztteam_getImagesPath();
+      if (fs.existsSync(imagesRootDir)) {
+        const nowMs = Date.now();
+        const oneDayAgoMs = nowMs - 24 * 60 * 60 * 1000;
+        const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+        const dirEntries = fs.readdirSync(imagesRootDir, { withFileTypes: true })
+          .filter(entry => entry.isDirectory() && entry.name !== 'source-originals')
+          .map(entry => entry.name);
 
-      for (const item of postedImagesWithVideos) {
-        if (!item.video_url) continue;
-        const filename = path.basename(item.video_url);
-        const filePath = path.join(videosDir, filename);
-        if (fs.existsSync(filePath)) {
-          try {
-            const stat = fs.statSync(filePath);
-            totalFreedBytes += stat.size;
-            fs.unlinkSync(filePath);
-          } catch (e) { }
+        for (let i = 0; i < dirEntries.length; i += 500) {
+          const chunkIds = dirEntries.slice(i, i + 500);
+          const dbRows = await this.prisma.ztteam_images.findMany({
+            where: { id: { in: chunkIds } },
+            select: { id: true, is_posted: true, status: true, video_status: true, posted_at: true, updated_at: true },
+          });
+          const rowMap = new Map(dbRows.map(r => [r.id, r]));
+
+          for (const folderId of chunkIds) {
+            const itemDir = path.join(imagesRootDir, folderId);
+            const row = rowMap.get(folderId);
+
+            if (!row) {
+              try {
+                const stat = fs.statSync(itemDir);
+                if (nowMs - stat.mtimeMs > 3600000) {
+                  totalFreedBytes += getDirSize(itemDir);
+                  fs.rmSync(itemDir, { recursive: true, force: true });
+                }
+              } catch (e) {}
+              continue;
+            }
+
+            const refTimeMs = new Date(row.posted_at || row.updated_at).getTime();
+            const updatedMs = new Date(row.updated_at).getTime();
+            const shouldPurgeDir =
+              (row.is_posted && refTimeMs < sevenDaysAgoMs) ||
+              (row.status === 'FAILED' && !row.is_posted && updatedMs < sevenDaysAgoMs);
+
+            if (shouldPurgeDir) {
+              try {
+                totalFreedBytes += getDirSize(itemDir);
+                fs.rmSync(itemDir, { recursive: true, force: true });
+              } catch (e) {}
+              continue;
+            }
+
+            if ((row.is_posted || row.video_status === 'COMPLETED') && updatedMs < oneDayAgoMs) {
+              for (const redundantName of ['source_original.png', 'original.png']) {
+                const p = path.join(itemDir, redundantName);
+                if (fs.existsSync(p)) {
+                  try {
+                    const stat = fs.statSync(p);
+                    totalFreedBytes += stat.size;
+                    fs.unlinkSync(p);
+                  } catch (e) {}
+                }
+              }
+              const tempHookDir = path.join(itemDir, 'temp_hook_render');
+              if (fs.existsSync(tempHookDir)) {
+                try {
+                  totalFreedBytes += getDirSize(tempHookDir);
+                  fs.rmSync(tempHookDir, { recursive: true, force: true });
+                } catch (e) {}
+              }
+            }
+          }
         }
       }
 
